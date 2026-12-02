@@ -1,0 +1,55 @@
+name: ECMWF Anticyclones
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ecmwf:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Installation du moteur
+        run: |
+          python -m pip install ecmwf-opendata eccodes numpy pillow
+
+      - name: Recuperation ECMWF IFS
+        run: |
+          python <<'PY'
+          from ecmwf.opendata import Client
+          from pathlib import Path
+
+          client = Client(source="ecmwf", model="ifs", resol="0p25")
+
+          Path("data").mkdir(exist_ok=True)
+
+          client.retrieve(
+              type="fc",
+              step=0,
+              param="msl",
+              target="data/mslp.grib2"
+          )
+
+          client.retrieve(
+              type="fc",
+              step=0,
+              levtype="pl",
+              levelist=850,
+              param="t",
+              target="data/t850.grib2"
+          )
+
+          print("Donnees ECMWF recuperees")
+          PY
+
+      - name: Verification des fichiers
+        run: ls -lh data/
+
+      - name: Sauvegarde des donnees
+        uses: actions/upload-artifact@v4
+        with:
+          name: ECMWF-IFS
+          path: data/
+          retention-days: 1
