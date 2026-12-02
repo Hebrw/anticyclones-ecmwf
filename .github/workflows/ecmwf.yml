@@ -2,6 +2,8 @@ name: ECMWF Anticyclones
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '30 8,20 * * *'
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ concurrency:
 jobs:
   ecmwf:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     environment:
       name: github-pages
@@ -33,45 +36,98 @@ jobs:
           python <<'PY'
           from ecmwf.opendata import Client
           from pathlib import Path
+          import json
 
-          client = Client(source="ecmwf", model="ifs", resol="0p25")
+          client = Client(
+              source="ecmwf",
+              model="ifs",
+              resol="0p25"
+          )
 
           Path("data").mkdir(exist_ok=True)
 
+          steps = (
+              list(range(0, 145, 3))
+              + list(range(150, 361, 6))
+          )
+
           run = client.latest(
+              stream="oper",
               type="fc",
-              step=0,
+              step=360,
               param="msl"
           )
 
+          print("Run ECMWF :", run, flush=True)
+          print("Echeances :", steps, flush=True)
+
+          common = {
+              "date": run.strftime("%Y%m%d"),
+              "time": run.hour,
+              "stream": "oper",
+              "type": "fc",
+              "step": steps
+          }
+
           client.retrieve(
-              date=run.strftime("%Y%m%d"),
-              time=run.hour,
-              type="fc",
-              step=0,
+              **common,
               param="msl",
               target="data/mslp.grib2"
           )
 
           client.retrieve(
-              date=run.strftime("%Y%m%d"),
-              time=run.hour,
-              type="fc",
-              step=0,
+              **common,
               levtype="pl",
               levelist=850,
               param="t",
               target="data/t850.grib2"
+          )
+
+          Path("data/steps.json").write_text(
+              json.dumps(steps)
+          )
+
+          print(
+              "Telechargement ECMWF termine",
+              flush=True
           )
           PY
 
       - name: Conversion des grilles WebP
         run: python convert_ecmwf.py
 
-      - name: Verification des grilles
+      - name: Verification des previsions
         run: |
-          ls -lh public/
-          cat public/catalogue.json
+          python <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("public")
+
+          catalogue = json.loads(
+              (root / "catalogue.json").read_text()
+          )
+
+          expected = json.loads(
+              Path("data/steps.json").read_text()
+          )
+
+          assert catalogue["steps"] == expected
+          assert len(catalogue["forecast"]) == len(expected)
+
+          for forecast in catalogue["forecast"]:
+              for parameter in ("T850", "MSLP"):
+                  file = root / forecast[parameter]["file"]
+                  assert file.is_file(), str(file)
+                  assert file.stat().st_size > 0
+
+          print("Run :", catalogue["run"])
+          print("Nombre d'echeances :", len(expected))
+          print("Derniere echeance :", max(expected))
+          print("Toutes les grilles sont presentes")
+          PY
+
+          du -sh public/
 
       - name: Configuration GitHub Pages
         uses: actions/configure-pages@v5
@@ -81,6 +137,6 @@ jobs:
         with:
           path: public
 
-      - name: Publication des grilles
+      - name: Publication des previsions
         id: deployment
         uses: actions/deploy-pages@v4
