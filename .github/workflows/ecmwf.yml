@@ -3,7 +3,7 @@ name: ECMWF Anticyclones
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 8,20 * * *'
+    - cron: '*/10 * * * *'
 
 permissions:
   contents: read
