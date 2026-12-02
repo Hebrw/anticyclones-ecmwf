@@ -1,5 +1,7 @@
 import json
+import shutil
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from PIL import Image
@@ -15,116 +17,208 @@ SOURCE = Path("data")
 OUTPUT = Path("public")
 OUTPUT.mkdir(parents=True, exist_ok=True)
 
+PARAMETERS = {
+    "T850": {
+        "source": "t850.grib2",
+        "offset": 100,
+        "scale": 100,
+        "unit": "C"
+    },
+    "MSLP": {
+        "source": "mslp.grib2",
+        "offset": 0,
+        "scale": 50,
+        "unit": "hPa"
+    }
+}
 
-def convert(filename, parameter, offset, scale):
-    with open(SOURCE / filename, "rb") as f:
-        gid = codes_grib_new_from_file(f)
 
-        if gid is None:
-            raise RuntimeError("Fichier GRIB2 vide")
+def convert(parameter, config):
+    results = {}
+    folder = OUTPUT / parameter
+    folder.mkdir(parents=True, exist_ok=True)
 
-        try:
-            w = codes_get(gid, "Ni")
-            h = codes_get(gid, "Nj")
+    offset = config["offset"]
+    scale = config["scale"]
 
-            date = codes_get(gid, "dataDate")
-            time = codes_get(gid, "dataTime")
-            step = codes_get(gid, "endStep")
+    with open(SOURCE / config["source"], "rb") as f:
 
-            values = np.asarray(
-                codes_get_values(gid),
-                dtype=np.float64
-            )
+        while True:
+            gid = codes_grib_new_from_file(f)
 
-            lat = np.asarray(
-                codes_get_array(gid, "latitudes")
-            )
+            if gid is None:
+                break
 
-            lon = np.asarray(
-                codes_get_array(gid, "longitudes")
-            )
+            try:
+                w = int(codes_get(gid, "Ni"))
+                h = int(codes_get(gid, "Nj"))
 
-            lon = (lon + 180) % 360 - 180
+                date = int(codes_get(gid, "dataDate"))
+                time = int(codes_get(gid, "dataTime"))
+                step = int(codes_get(gid, "endStep"))
 
-            order = np.lexsort((lon, -lat))
+                values = np.asarray(
+                    codes_get_values(gid),
+                    dtype=np.float64
+                )
 
-            values = values[order].reshape(h, w)
+                lat = np.asarray(
+                    codes_get_array(gid, "latitudes")
+                )
 
-            if parameter == "T850":
-                values = values - 273.15
-                unit = "C"
+                lon = np.asarray(
+                    codes_get_array(gid, "longitudes")
+                )
 
-            elif parameter == "MSLP":
-                values = values / 100.0
-                unit = "hPa"
+                lon = (lon + 180) % 360 - 180
 
-            valid = np.isfinite(values)
-            valid &= np.abs(values) < 1e10
+                order = np.lexsort((lon, -lat))
+                values = values[order].reshape(h, w)
 
-            if not np.any(valid):
-                raise RuntimeError("Aucune valeur valide")
+                valid = np.isfinite(values)
+                valid &= np.abs(values) < 1e10
 
-            raw = np.zeros((h, w), dtype=np.uint16)
+                if parameter == "T850":
+                    values = values - 273.15
+                else:
+                    values = values / 100.0
 
-            raw[valid] = np.clip(
-                np.rint(
+                if not np.any(valid):
+                    raise RuntimeError("Grille vide")
+
+                encoded = np.rint(
                     (values[valid] + offset) * scale
-                ),
-                1,
-                65535
-            ).astype(np.uint16)
+                )
 
-            pixels = np.zeros(
-                (h, w, 3), dtype=np.uint8
-            )
+                if np.any(encoded < 1) or np.any(encoded > 65535):
+                    raise RuntimeError(
+                        "Valeur hors plage encodage"
+                    )
 
-            pixels[:, :, 0] = raw >> 8
-            pixels[:, :, 1] = raw & 255
+                raw = np.zeros(
+                    (h, w), dtype=np.uint16
+                )
 
-            target = OUTPUT / f"{parameter}.webp"
+                raw[valid] = encoded.astype(np.uint16)
 
-            Image.fromarray(pixels).save(
-                target,
-                format="WEBP",
-                lossless=True,
-                quality=100,
-                method=6
-            )
+                pixels = np.zeros(
+                    (h, w, 3), dtype=np.uint8
+                )
 
-            decoded = np.asarray(
-                Image.open(target).convert("RGB")
-            )
+                pixels[:, :, 0] = raw >> 8
+                pixels[:, :, 1] = raw & 255
 
-            if not np.array_equal(decoded, pixels):
-                raise RuntimeError("Encodage non conforme")
+                filename = f"{step:03d}.webp"
+                target = folder / filename
 
-            metadata = {
-                "parameter": parameter,
-                "file": target.name,
-                "width": int(w),
-                "height": int(h),
-                "bounds": [
-                    float(lat.min()),
-                    float(lon.min()),
-                    float(lat.max()),
-                    float(lon.max())
-                ],
-                "offset": offset,
-                "scale": scale,
-                "unit": unit,
-                "date": int(date),
-                "time": int(time),
-                "step": int(step),
-                "minimum": float(values[valid].min()),
-                "maximum": float(values[valid].max())
-            }
+                Image.fromarray(pixels).save(
+                    target,
+                    format="WEBP",
+                    lossless=True,
+                    quality=100,
+                    method=4
+                )
 
-            print(json.dumps(metadata, indent=2))
+                with Image.open(target) as image:
+                    decoded = np.asarray(
+                        image.convert("RGB")
+                    )
 
-            return metadata
+                if not np.array_equal(decoded, pixels):
+                    raise RuntimeError(
+                        "Encodage WebP non conforme"
+                    )
 
-        finally:
-            codes_release(gid)
+                run = datetime.strptime(
+                    f"{date}{time:04d}",
+                    "%Y%m%d%H%M"
+                ).replace(tzinfo=timezone.utc)
+
+                valid_time = run + timedelta(hours=step)
+
+                if step in results:
+                    raise RuntimeError(
+                        "Echeance dupliquee"
+                    )
+
+                results[step] = {
+                    "parameter": parameter,
+                    "file": f"{parameter}/{filename}",
+                    "width": w,
+                    "height": h,
+                    "bounds": [
+                        float(lat.min()),
+                        float(lon.min()),
+                        float(lat.max()),
+                        float(lon.max())
+                    ],
+                    "offset": offset,
+                    "scale": scale,
+                    "unit": config["unit"],
+                    "date": date,
+                    "time": time,
+                    "step": step,
+                    "run": run.isoformat(),
+                    "validTime": valid_time.isoformat(),
+                    "minimum": float(values[valid].min()),
+                    "maximum": float(values[valid].max())
+                }
+
+                print(
+                    f"{parameter} +{step}h : OK",
+                    flush=True
+                )
+
+            finally:
+                codes_release(gid)
+
+    if not results:
+        raise RuntimeError(
+            f"Aucune grille pour {parameter}"
+        )
+
+    return results
+
+
+t850 = convert("T850", PARAMETERS["T850"])
+mslp = convert("MSLP", PARAMETERS["MSLP"])
+
+if set(t850) != set(mslp):
+    raise RuntimeError(
+        "Echeances T850 et MSLP differentes"
+    )
+
+steps = sorted(t850)
+
+runs = {
+    grid["run"]
+    for grids in (t850, mslp)
+    for grid in grids.values()
+}
+
+if len(runs) != 1:
+    raise RuntimeError("Runs ECMWF differents")
+
+if 0 not in steps:
+    raise RuntimeError("Echeance initiale absente")
+
+# Compatibilite avec le prototype V2
+
+grids = {}
+
+for parameter, results in (
+    ("T850", t850),
+    ("MSLP", mslp)
+):
+    first = results[0].copy()
+
+    shutil.copyfile(
+        OUTPUT / first["file"],
+        OUTPUT / f"{parameter}.webp"
+    )
+
+    first["file"] = f"{parameter}.webp"
+    grids[parameter] = first
 
 
 catalogue = {
@@ -132,14 +226,18 @@ catalogue = {
     "source": "ECMWF Open Data",
     "licence": "CC BY 4.0",
     "resolution": 0.25,
-    "grids": {
-        "T850": convert(
-            "t850.grib2", "T850", 100, 100
-        ),
-        "MSLP": convert(
-            "mslp.grib2", "MSLP", 0, 50
-        )
-    }
+    "run": t850[0]["run"],
+    "steps": steps,
+    "grids": grids,
+    "forecast": [
+        {
+            "step": step,
+            "validTime": t850[step]["validTime"],
+            "T850": t850[step],
+            "MSLP": mslp[step]
+        }
+        for step in steps
+    ]
 }
 
 with open(
@@ -149,4 +247,6 @@ with open(
 ) as f:
     json.dump(catalogue, f, indent=2)
 
-print("Conversion ECMWF terminee")
+print(
+    f"Conversion terminee : {len(steps)} echeances"
+)
