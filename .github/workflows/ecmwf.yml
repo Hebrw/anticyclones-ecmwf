@@ -44,15 +44,17 @@ jobs:
 
           Path("data").mkdir(exist_ok=True)
 
+          # Previsions glissantes sur 7 jours
           steps = (
               list(range(0, 145, 3))
-              + list(range(150, 361, 6))
+              + list(range(150, 169, 6))
           )
 
+          # Recherche du dernier run disponible a 168 h
           run = client.latest(
               stream="oper",
               type="fc",
-              step=360,
+              step=168,
               param="msl"
           )
 
@@ -112,6 +114,7 @@ jobs:
 
           assert catalogue["steps"] == expected
           assert len(catalogue["forecast"]) == len(expected)
+          assert max(expected) == 168
 
           for forecast in catalogue["forecast"]:
               for parameter in ("T850", "MSLP"):
