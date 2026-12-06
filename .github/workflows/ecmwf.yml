@@ -1,129 +1,130 @@
-# Test nouvelle version de publication ECMWF
 name: ECMWF Anticyclones
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: ecmwf-pages
   cancel-in-progress: false
-
 jobs:
   ecmwf:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
+    timeout-minutes: 30
     steps:
-      - name: Chargement du depot
-        uses: actions/checkout@v4
-
-      - name: Installation du moteur
-        run: |
-          python -m pip install ecmwf-opendata eccodes numpy pillow
-
-      - name: Recuperation ECMWF IFS
+      - uses: actions/checkout@v4
+      - name: Detection du dernier run complet
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.ECMWF_PUBLISH_TOKEN }}
         run: |
           python <<'PY'
-          from ecmwf.opendata import Client
-          from pathlib import Path
-          import json
-          import time
+          import json, os, subprocess, urllib.request, urllib.error
           from datetime import datetime, timezone, timedelta
-
-          client = Client(
-              source="ecmwf",
-              model="ifs",
-              resol="0p25"
-          )
-
-          Path("data").mkdir(exist_ok=True)
-
-          # Previsions glissantes sur 7 jours
-          steps = (
-              list(range(0, 145, 3))
-              + list(range(150, 169, 6))
-          )
-
-          # Meme procedure pour les deux cycles, en UTC.
-          # Le cycle devient attendu a 08:30 ou 20:30 UTC.
+          from pathlib import Path
+          # Read the actual published branch, not a potentially cached Pages response.
+          p = subprocess.run(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/catalogue.json?ref=gh-pages','--jq','.content'], capture_output=True, text=True)
+          import base64
+          old = None
+          if p.returncode == 0:
+              old = datetime.fromisoformat(json.loads(base64.b64decode(p.stdout))['run'])
+          elif '404' not in p.stderr:
+              raise RuntimeError(p.stderr)
           now = datetime.now(timezone.utc)
-          anchor = now - timedelta(hours=8, minutes=30)
-          run = anchor.replace(hour=12 if anchor.hour >= 12 else 0,
-                               minute=0, second=0, microsecond=0)
-
-          Path("data/run.txt").write_text(run.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
-          print("Run ECMWF :", run, flush=True)
-          print("Echeances :", steps, flush=True)
-
-          common = {
-              "date": run.strftime("%Y%m%d"),
-              "time": run.hour,
-              "stream": "oper",
-              "type": "fc",
-              "step": steps
-          }
-
-          # Ne jamais revenir au cycle precedent en cas de retard.
-          for attempt in range(1, 10):
-              try:
-                  for filename in ("mslp.grib2", "t850.grib2"):
-                      (Path("data") / filename).unlink(missing_ok=True)
-                  client.retrieve(
-                      **common,
-                      param="msl",
-                      target="data/mslp.grib2"
-                  )
-
-                  client.retrieve(
-                      **common,
-                      levtype="pl",
-                      levelist=850,
-                      param="t",
-                      target="data/t850.grib2"
-                  )
+          anchor = now.replace(hour=now.hour//6*6, minute=0, second=0, microsecond=0)
+          selected = None
+          for i in range(8):
+              run = anchor - timedelta(hours=6*i)
+              if old is not None and run <= old:
                   break
-              except Exception as exc:
-                  print(f"Tentative {attempt}/9 : {exc}", flush=True)
-                  if attempt == 9:
-                      raise
-                  time.sleep(300)
-
-          Path("data/steps.json").write_text(
-              json.dumps(steps)
-          )
-
-          print(
-              "Telechargement ECMWF termine",
-              flush=True
-          )
+              end = 168 if run.hour in (0,12) else 144
+              steps = list(range(0,145,3)) + list(range(150,end+1,6))
+              for stream in (('oper',) if run.hour in (0,12) else ('oper','scda')):
+                  base = f'https://data.ecmwf.int/forecasts/{run:%Y%m%d}/{run:%H}z/ifs/0p25/{stream}/{run:%Y%m%d%H}0000-'
+                  def ready(step):
+                      url = base + f'{step}h-{stream}-fc.grib2.index'
+                      try:
+                          with urllib.request.urlopen(url, timeout=20) as r:
+                              rows = [json.loads(line) for line in r if line.strip()]
+                      except urllib.error.HTTPError as e:
+                          if e.code == 404: return False
+                          raise
+                      return any(x.get('param')=='msl' for x in rows) and any(x.get('param')=='t' and str(x.get('levelist'))=='850' for x in rows)
+                  if ready(end) and all(ready(s) for s in steps if s != end):
+                      selected = dict(run=run.isoformat(), stream=stream, steps=steps)
+                      break
+              if selected: break
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print('new='+('true' if selected else 'false'), file=f)
+          if selected:
+              Path('data').mkdir(exist_ok=True)
+              Path('data/selection.json').write_text(json.dumps(selected))
+              print(selected)
+          else:
+              print('Aucun nouveau run complet.')
           PY
-
-      - name: Conversion des grilles WebP
-        run: python convert_ecmwf.py
-
-      - name: Verification des previsions
+      - name: Installation du moteur
+        if: steps.detect.outputs.new == 'true'
+        run: python -m pip install ecmwf-opendata eccodes numpy pillow
+      - name: Recuperation ECMWF IFS
+        if: steps.detect.outputs.new == 'true'
         run: |
           python <<'PY'
           import json
           from pathlib import Path
-
-          root = Path("public")
-
-          catalogue = json.loads(
-              (root / "catalogue.json").read_text()
-          )
-
-          expected = json.loads(
-              Path("data/steps.json").read_text()
-          )
-
           from datetime import datetime
+          from ecmwf.opendata import Client
+          s=json.loads(Path('data/selection.json').read_text())
+          run=datetime.fromisoformat(s['run'])
+          client=Client(source='ecmwf',model='ifs',resol='0p25')
+          common=dict(date=run.strftime('%Y%m%d'),time=run.hour,stream=s['stream'],type='fc',step=s['steps'])
+          client.retrieve(**common,param='msl',target='data/mslp.grib2')
+          client.retrieve(**common,levtype='pl',levelist=850,param='t',target='data/t850.grib2')
+          PY
+      - name: Conversion et verification
+        if: steps.detect.outputs.new == 'true'
+        run: |
+          rm -rf public
+          python convert_ecmwf.py
+          python <<'PY'
+          import json
+          from pathlib import Path
+          s=json.loads(Path('data/selection.json').read_text())
+          c=json.loads(Path('public/catalogue.json').read_text())
+          assert c['run']==s['run'] and c['steps']==s['steps']
+          assert [x['step'] for x in c['forecast']]==s['steps']
+          for x in c['forecast']:
+              for p in ('T850','MSLP'):
+                  assert x[p]['run']==s['run']
+                  assert (Path('public')/x[p]['file']).stat().st_size>0
+          Path('public/.nojekyll').touch()
+          PY
+      - name: Publication sur la branche gh-pages
+        if: steps.detect.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ECMWF_PUBLISH_TOKEN }}
+        run: |
+          gh auth setup-git
+          git -C public init -b gh-pages
+          git -C public config user.name 'ECMWF Anticyclones'
+          git -C public config user.email 'actions@users.noreply.github.com'
+          git -C public add .
+          git -C public commit -m "ECMWF $(date -u +%FT%TZ)"
+          git -C public remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C public -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin gh-pages
+      - name: Verification publique
+        if: steps.detect.outputs.new == 'true'
+        run: |
+          python <<'PY'
+          import hashlib, time, urllib.request
+          from pathlib import Path
+          expected=hashlib.sha256(Path('public/catalogue.json').read_bytes()).digest()
+          for i in range(30):
+              try:
+                  url=f'https://hebrw.github.io/anticyclones-ecmwf/catalogue.json?v={time.time_ns()}'
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Cache-Control':'no-cache'}),timeout=15) as r:
+                      if hashlib.sha256(r.read()).digest()==expected:
+                          print('Nouveau catalogue public confirme'); break
+              except Exception as e: print(e)
+              time.sleep(20)
+          else: raise RuntimeError('Catalogue public non actualise')
+          PY
