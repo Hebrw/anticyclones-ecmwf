@@ -58,6 +58,7 @@ jobs:
               param="msl"
           )
 
+          Path("data/run.txt").write_text(run.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
           print("Run ECMWF :", run, flush=True)
           print("Echeances :", steps, flush=True)
 
@@ -112,6 +113,7 @@ jobs:
               Path("data/steps.json").read_text()
           )
 
+          assert catalogue["run"] == Path("data/run.txt").read_text().strip(), "Run converti incorrect"
           assert catalogue["steps"] == expected
           assert len(catalogue["forecast"]) == len(expected)
           assert max(expected) == 168
@@ -124,20 +126,3 @@ jobs:
 
           print("Run :", catalogue["run"])
           print("Nombre d'echeances :", len(expected))
-          print("Derniere echeance :", max(expected))
-          print("Toutes les grilles sont presentes")
-          PY
-
-          du -sh public/
-
-      - name: Configuration GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Preparation de la publication
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: public
-
-      - name: Publication des previsions
-        id: deployment
-        uses: actions/deploy-pages@v4
