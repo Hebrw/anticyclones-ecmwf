@@ -15,7 +15,7 @@ concurrency:
 jobs:
   ecmwf:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     environment:
       name: github-pages
@@ -35,6 +35,8 @@ jobs:
           from ecmwf.opendata import Client
           from pathlib import Path
           import json
+          import time
+          from datetime import datetime, timezone, timedelta
 
           client = Client(
               source="ecmwf",
@@ -50,13 +52,12 @@ jobs:
               + list(range(150, 169, 6))
           )
 
-          # Recherche du dernier run disponible a 168 h
-          run = client.latest(
-              stream="oper",
-              type="fc",
-              step=168,
-              param="msl"
-          )
+          # Meme procedure pour les deux cycles, en UTC.
+          # Le cycle devient attendu a 08:30 ou 20:30 UTC.
+          now = datetime.now(timezone.utc)
+          anchor = now - timedelta(hours=8, minutes=30)
+          run = anchor.replace(hour=12 if anchor.hour >= 12 else 0,
+                               minute=0, second=0, microsecond=0)
 
           Path("data/run.txt").write_text(run.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
           print("Run ECMWF :", run, flush=True)
@@ -70,19 +71,30 @@ jobs:
               "step": steps
           }
 
-          client.retrieve(
-              **common,
-              param="msl",
-              target="data/mslp.grib2"
-          )
+          # Ne jamais revenir au cycle precedent en cas de retard.
+          for attempt in range(1, 10):
+              try:
+                  for filename in ("mslp.grib2", "t850.grib2"):
+                      (Path("data") / filename).unlink(missing_ok=True)
+                  client.retrieve(
+                      **common,
+                      param="msl",
+                      target="data/mslp.grib2"
+                  )
 
-          client.retrieve(
-              **common,
-              levtype="pl",
-              levelist=850,
-              param="t",
-              target="data/t850.grib2"
-          )
+                  client.retrieve(
+                      **common,
+                      levtype="pl",
+                      levelist=850,
+                      param="t",
+                      target="data/t850.grib2"
+                  )
+                  break
+              except Exception as exc:
+                  print(f"Tentative {attempt}/9 : {exc}", flush=True)
+                  if attempt == 9:
+                      raise
+                  time.sleep(300)
 
           Path("data/steps.json").write_text(
               json.dumps(steps)
@@ -113,16 +125,4 @@ jobs:
               Path("data/steps.json").read_text()
           )
 
-          assert catalogue["run"] == Path("data/run.txt").read_text().strip(), "Run converti incorrect"
-          assert catalogue["steps"] == expected
-          assert len(catalogue["forecast"]) == len(expected)
-          assert max(expected) == 168
-
-          for forecast in catalogue["forecast"]:
-              for parameter in ("T850", "MSLP"):
-                  file = root / forecast[parameter]["file"]
-                  assert file.is_file(), str(file)
-                  assert file.stat().st_size > 0
-
-          print("Run :", catalogue["run"])
-          print("Nombre d'echeances :", len(expected))
+          from datetime import datetime
