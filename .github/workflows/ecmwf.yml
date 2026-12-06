@@ -12,6 +12,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Detection du dernier run complet
         id: detect
         env:
@@ -36,17 +38,19 @@ jobs:
               run = anchor - timedelta(hours=6*i)
               if old is not None and run <= old:
                   break
-              end = 168 if run.hour in (0,12) else 144
-              steps = list(range(0,145,3)) + list(range(150,end+1,6))
-              for stream in (('oper',) if run.hour in (0,12) else ('oper','scda')):
+              end = 168 if run.hour in (0,12) else 90
+              steps = list(range(0,min(end,144)+1,3)) + list(range(150,end+1,6))
+              for stream in ('oper',):
                   base = f'https://data.ecmwf.int/forecasts/{run:%Y%m%d}/{run:%H}z/ifs/0p25/{stream}/{run:%Y%m%d%H}0000-'
                   def ready(step):
-                      url = base + f'{step}h-{stream}-fc.grib2.index'
+                      url = base + f'{step}h-{stream}-fc.index'
                       try:
                           with urllib.request.urlopen(url, timeout=20) as r:
                               rows = [json.loads(line) for line in r if line.strip()]
                       except urllib.error.HTTPError as e:
-                          if e.code == 404: return False
+                          if e.code == 404:
+                                   print(f"Index absent : {url}", flush=True)
+                                   return False
                           raise
                       return any(x.get('param')=='msl' for x in rows) and any(x.get('param')=='t' and str(x.get('levelist'))=='850' for x in rows)
                   if ready(end) and all(ready(s) for s in steps if s != end):
