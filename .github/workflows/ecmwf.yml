@@ -27,8 +27,11 @@ jobs:
           p = subprocess.run(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/catalogue.json?ref=gh-pages','--jq','.content'], capture_output=True, text=True)
           import base64
           old = None
+          upgrade = False
           if p.returncode == 0:
-              old = datetime.fromisoformat(json.loads(base64.b64decode(p.stdout))['run'])
+              published = json.loads(base64.b64decode(p.stdout))
+              old = datetime.fromisoformat(published['run'])
+              upgrade = not all('T2M' in x for x in published.get('forecast', [])) or 'T2M' not in published.get('grids', {})
           elif '404' not in p.stderr:
               raise RuntimeError(p.stderr)
           now = datetime.now(timezone.utc)
@@ -36,7 +39,7 @@ jobs:
           selected = None
           for i in range(8):
               run = anchor - timedelta(hours=6*i)
-              if old is not None and run <= old:
+              if old is not None and (run < old or (run == old and not upgrade)):
                   break
               end = 168 if run.hour in (0,12) else 90
               steps = list(range(0,min(end,144)+1,3)) + list(range(150,end+1,6))
@@ -52,7 +55,7 @@ jobs:
                                    print(f"Index absent : {url}", flush=True)
                                    return False
                           raise
-                      return any(x.get('param')=='msl' for x in rows) and any(x.get('param')=='t' and str(x.get('levelist'))=='850' for x in rows)
+                      return any(x.get('param')=='msl' for x in rows) and any(x.get('param')=='t' and str(x.get('levelist'))=='850' for x in rows) and any(x.get('param')=='2t' for x in rows)
                   if ready(end) and all(ready(s) for s in steps if s != end):
                       selected = dict(run=run.isoformat(), stream=stream, steps=steps)
                       break
@@ -83,6 +86,7 @@ jobs:
           common=dict(date=run.strftime('%Y%m%d'),time=run.hour,stream=s['stream'],type='fc',step=s['steps'])
           client.retrieve(**common,param='msl',target='data/mslp.grib2')
           client.retrieve(**common,levtype='pl',levelist=850,param='t',target='data/t850.grib2')
+          client.retrieve(**common,levtype='sfc',param='2t',target='data/t2m.grib2')
           PY
       - name: Conversion et verification
         if: steps.detect.outputs.new == 'true'
@@ -97,7 +101,7 @@ jobs:
           assert c['run']==s['run'] and c['steps']==s['steps']
           assert [x['step'] for x in c['forecast']]==s['steps']
           for x in c['forecast']:
-              for p in ('T850','MSLP'):
+              for p in ('T850','MSLP','T2M'):
                   assert x[p]['run']==s['run']
                   assert (Path('public')/x[p]['file']).stat().st_size>0
           Path('public/.nojekyll').touch()
