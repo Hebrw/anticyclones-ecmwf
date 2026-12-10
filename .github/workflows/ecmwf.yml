@@ -9,7 +9,14 @@ concurrency:
 jobs:
   ecmwf:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        model: [ifs, aifs]
+    env:
+      MODEL: ${{ matrix.model }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,14 +31,18 @@ jobs:
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
           # Read the actual published branch, not a potentially cached Pages response.
-          p = subprocess.run(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/catalogue.json?ref=gh-pages','--jq','.content'], capture_output=True, text=True)
+          model = os.environ['MODEL']
+          prefix = 'aifs/' if model == 'aifs' else ''
+          p = subprocess.run(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'+prefix+'catalogue.json?ref=gh-pages','--jq','.content'], capture_output=True, text=True)
           import base64
           old = None
+          model = os.environ['MODEL']
+          prefix = 'aifs/' if model == 'aifs' else ''
           upgrade = False
           if p.returncode == 0:
               published = json.loads(base64.b64decode(p.stdout))
               old = datetime.fromisoformat(published['run'])
-              upgrade = not all('T2M' in x for x in published.get('forecast', [])) or 'T2M' not in published.get('grids', {})
+              upgrade = max(published.get('steps',[0])) < (360 if model == 'aifs' or old.hour in (0,12) else 90) or not all('T2M' in x for x in published.get('forecast', [])) or 'T2M' not in published.get('grids', {})
           elif '404' not in p.stderr:
               raise RuntimeError(p.stderr)
           now = datetime.now(timezone.utc)
@@ -41,10 +52,10 @@ jobs:
               run = anchor - timedelta(hours=6*i)
               if old is not None and (run < old or (run == old and not upgrade)):
                   break
-              end = 168 if run.hour in (0,12) else 90
-              steps = list(range(0,min(end,144)+1,3)) + list(range(150,end+1,6))
-              for stream in ('oper',):
-                  base = f'https://data.ecmwf.int/forecasts/{run:%Y%m%d}/{run:%H}z/ifs/0p25/{stream}/{run:%Y%m%d%H}0000-'
+              end = 360 if model == 'aifs' or run.hour in (0,12) else 90
+              steps = list(range(0,end+1,6)) if model == 'aifs' else list(range(0,min(end,144)+1,3)) + list(range(150,end+1,6))
+              for stream in (('oper',) if model == 'ifs' else ('oper',)):
+                  base = f'https://data.ecmwf.int/forecasts/{run:%Y%m%d}/{run:%H}z/{model if model == "ifs" else "aifs-single"}/0p25/{stream}/{run:%Y%m%d%H}0000-'
                   def ready(step):
                       url = base + f'{step}h-{stream}-fc.index'
                       try:
@@ -82,7 +93,7 @@ jobs:
           from ecmwf.opendata import Client
           s=json.loads(Path('data/selection.json').read_text())
           run=datetime.fromisoformat(s['run'])
-          client=Client(source='ecmwf',model='ifs',resol='0p25')
+          client=Client(source='ecmwf',model=('aifs-single' if __import__('os').environ['MODEL']=='aifs' else 'ifs'),resol='0p25')
           common=dict(date=run.strftime('%Y%m%d'),time=run.hour,stream=s['stream'],type='fc',step=s['steps'])
           client.retrieve(**common,param='msl',target='data/mslp.grib2')
           client.retrieve(**common,levtype='pl',levelist=850,param='t',target='data/t850.grib2')
@@ -112,23 +123,32 @@ jobs:
           GH_TOKEN: ${{ secrets.ECMWF_PUBLISH_TOKEN }}
         run: |
           gh auth setup-git
-          git -C public init -b gh-pages
-          git -C public config user.name 'ECMWF Anticyclones'
-          git -C public config user.email 'actions@users.noreply.github.com'
-          git -C public add .
-          git -C public commit -m "ECMWF $(date -u +%FT%TZ)"
-          git -C public remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git -C public -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin gh-pages
+          git clone --depth 1 --branch gh-pages "https://github.com/${GITHUB_REPOSITORY}.git" publish
+          if [ "$MODEL" = aifs ]; then
+            rm -rf publish/aifs
+            mkdir -p publish/aifs
+            cp -a public/. publish/aifs/
+          else
+            rm -rf publish/T850 publish/T2M publish/MSLP
+            cp -a public/. publish/
+          fi
+          git -C publish config user.name 'ECMWF Anticyclones'
+          git -C publish config user.email 'actions@users.noreply.github.com'
+          git -C publish checkout --orphan snapshot
+          git -C publish add .
+          git -C publish commit -m "ECMWF $MODEL $(date -u +%FT%TZ)"
+          git -C publish -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin HEAD:gh-pages
       - name: Verification publique
         if: steps.detect.outputs.new == 'true'
         run: |
           python <<'PY'
-          import hashlib, time, urllib.request
+          import hashlib, time, urllib.request, os
           from pathlib import Path
           expected=hashlib.sha256(Path('public/catalogue.json').read_bytes()).digest()
           for i in range(30):
               try:
-                  url=f'https://hebrw.github.io/anticyclones-ecmwf/catalogue.json?v={time.time_ns()}'
+                  prefix='aifs/' if os.environ['MODEL']=='aifs' else ''
+                  url=f'https://hebrw.github.io/anticyclones-ecmwf/{prefix}catalogue.json?v={time.time_ns()}'
                   with urllib.request.urlopen(urllib.request.Request(url,headers={'Cache-Control':'no-cache'}),timeout=15) as r:
                       if hashlib.sha256(r.read()).digest()==expected:
                           print('Nouveau catalogue public confirme'); break
