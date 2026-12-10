@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -231,7 +232,7 @@ for parameter, results in (
 
 
 catalogue = {
-    "model": "ECMWF IFS",
+    "model": "ECMWF AIFS" if os.environ.get("MODEL") == "aifs" else "ECMWF IFS",
     "source": "ECMWF Open Data",
     "licence": "CC BY 4.0",
     "resolution": 0.25,
